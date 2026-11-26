@@ -118,7 +118,7 @@ class VoiceConversationPipeline:
         turn_start = time.perf_counter()
         self.conversation_history.append({"role": "user", "content": user_text})
         recent_messages = [self.conversation_history[0]] + self.conversation_history[1:][
-            -self.config.history_window_turns :
+           -(self.config.history_window_turns * 2) :
         ]
 
         stream = self.client.chat.completions.create(

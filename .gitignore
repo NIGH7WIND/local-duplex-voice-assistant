@@ -33,6 +33,7 @@ sessions/
 *.wav
 *.mp3
 *.pcm
+ARCHITECTURE.md
 
 # Caches & Linters
 .uv/

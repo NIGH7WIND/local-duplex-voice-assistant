@@ -1,0 +1,36 @@
+[project]
+name = "local-voice-agent"
+version = "0.1.0"
+description = "Low-latency, full-duplex local conversational voice agent with barge-in and per-turn telemetry"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "kokoro-onnx>=0.4.9",
+    "numpy>=1.26.0",
+    "onnxruntime-gpu[cuda,cudnn]>=1.20.0,<1.27.0; sys_platform == 'win32' or sys_platform == 'linux'",
+    "onnxruntime>=1.20.0; sys_platform == 'darwin'",
+    "openai>=1.50.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "rich>=13.9.0",
+    "silero-vad>=5.1.2",
+    "sounddevice>=0.5.1",
+    "torch>=2.4.0",
+    "useful-moonshine-onnx>=0.1.0",
+]
+
+[tool.uv]
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
+[project.scripts]
+voice-agent = "voice_agent.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_agent"]

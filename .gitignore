@@ -1,0 +1,53 @@
+# Python & Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.Python
+pip-wheel-metadata/
+
+# Virtual Environments (uv / venv)
+.venv/
+venv/
+ENV/
+env/
+
+# Environment Variables & Secrets
+.env
+.env.*
+!.env.example
+
+# Project-Specific Runtime Artifacts (Models, Audio, Notes & Telemetry)
+.models/
+models/
+*.gguf
+*.onnx
+*.bin
+sessions/
+*.jsonl
+*.wav
+*.mp3
+*.pcm
+
+# Caches & Linters
+.uv/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# IDEs & OS Files
+.vscode/
+.idea/
+.antigravity/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini

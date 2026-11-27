@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "kokoro-onnx>=0.4.9",
+    "moonshine-voice>=0.1.0",
     "numpy>=1.26.0",
     "onnxruntime-gpu[cuda,cudnn]>=1.20.0,<1.27.0; sys_platform == 'win32' or sys_platform == 'linux'",
     "onnxruntime>=1.20.0; sys_platform == 'darwin'",
@@ -16,7 +17,6 @@ dependencies = [
     "silero-vad>=5.1.2",
     "sounddevice>=0.5.1",
     "torch>=2.4.0",
-    "useful-moonshine-onnx>=0.1.0",
 ]
 
 [tool.uv]

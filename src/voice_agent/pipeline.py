@@ -19,7 +19,12 @@ import numpy as np
 import onnxruntime as ort
 import torch
 from kokoro_onnx import Kokoro
-from moonshine_onnx import MoonshineOnnxModel, load_tokenizer
+from moonshine_voice import (
+    ModelArch,
+    Transcriber,
+    TranscriptEventListener,
+    get_model_for_language,
+)
 from openai import OpenAI
 from rich.console import Console
 from silero_vad import VADIterator, load_silero_vad
@@ -56,6 +61,15 @@ KOKORO_VOICES_URL = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
 )
 
+MOONSHINE_ARCH_MAP: dict[str, ModelArch] = {
+    "tiny": ModelArch.TINY,
+    "base": ModelArch.BASE,
+    "tiny-streaming": ModelArch.TINY_STREAMING,
+    "base-streaming": ModelArch.BASE_STREAMING,
+    "small-streaming": ModelArch.SMALL_STREAMING,
+    "medium-streaming": ModelArch.MEDIUM_STREAMING,
+}
+
 
 def ensure_kokoro_assets(kokoro_dir: Path) -> tuple[Path, Path]:
     kokoro_dir.mkdir(parents=True, exist_ok=True)
@@ -70,14 +84,53 @@ def ensure_kokoro_assets(kokoro_dir: Path) -> tuple[Path, Path]:
     return model_path, voices_path
 
 
+def ensure_moonshine_assets(config: AgentConfig) -> tuple[str, ModelArch]:
+    """Resolves or downloads Moonshine v2 streaming weights into config.moonshine_dir."""
+    arch = MOONSHINE_ARCH_MAP[config.moonshine_arch]
+    config.moonshine_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("MOONSHINE_VOICE_CACHE", str(config.moonshine_dir.resolve()))
+
+    # Reuse weights if already downloaded via `python -m moonshine_voice.download --root <moonshine_dir>`
+    expected_dir = (
+        config.moonshine_dir
+        / "download.moonshine.ai"
+        / "model"
+        / f"{config.moonshine_arch}-{config.moonshine_language}"
+        / "quantized"
+    )
+    if expected_dir.exists():
+        return str(expected_dir), arch
+
+    model_path, resolved_arch = get_model_for_language(
+        wanted_language=config.moonshine_language,
+        wanted_model_arch=arch,
+    )
+    return str(model_path), resolved_arch
+
+
 def clean_transcript(text: str) -> str:
     text = re.sub(r"\bsequel\b", "SQL", text, flags=re.IGNORECASE)
     text = re.sub(r"\bnon[- ]?sql\b", "NoSQL", text, flags=re.IGNORECASE)
     return text.strip()
 
 
+class _TurnTranscriptCollector(TranscriptEventListener):
+    """Collects finalized transcript lines emitted while a VAD speech turn is active."""
+
+    def __init__(self) -> None:
+        self.completed_lines: list[str] = []
+
+    def reset(self) -> None:
+        self.completed_lines.clear()
+
+    def on_line_completed(self, event) -> None:
+        text = (event.line.text or "").strip()
+        if text:
+            self.completed_lines.append(text)
+
+
 class VoiceConversationPipeline:
-    """Coordinates Silero VAD, Moonshine STT, streaming LLM, Kokoro CUDA TTS, and telemetry."""
+    """Coordinates Silero VAD, Moonshine Voice streaming STT, LLM, Kokoro CUDA TTS, and telemetry."""
 
     def __init__(self, config: AgentConfig, audio: FullDuplexAudioEngine) -> None:
         self.config = config
@@ -90,14 +143,19 @@ class VoiceConversationPipeline:
             {"role": "system", "content": self.system_prompt}
         ]
 
-        console.print("[cyan]Loading Silero VAD, Moonshine STT, and Kokoro-82M (CUDA)...[/cyan]")
+        console.print(
+            f"[cyan]Loading Silero VAD, Moonshine Voice ({config.moonshine_arch}), and Kokoro-82M (CUDA)...[/cyan]"
+        )
         _register_nvidia_dll_dirs()
         if hasattr(ort, "preload_dlls"):
             ort.preload_dlls()
 
         self.vad_model = load_silero_vad()
-        self.stt_model = MoonshineOnnxModel(model_name=config.moonshine_model)
-        self.tokenizer = load_tokenizer()
+        stt_model_path, stt_model_arch = ensure_moonshine_assets(config)
+        self.transcriber = Transcriber(
+            model_path=stt_model_path,
+            model_arch=stt_model_arch,
+        )
 
         model_path, voices_path = ensure_kokoro_assets(config.kokoro_dir)
         sess_opts = ort.SessionOptions()
@@ -118,7 +176,7 @@ class VoiceConversationPipeline:
         turn_start = time.perf_counter()
         self.conversation_history.append({"role": "user", "content": user_text})
         recent_messages = [self.conversation_history[0]] + self.conversation_history[1:][
-           -(self.config.history_window_turns * 2) :
+            -(self.config.history_window_turns * 2) :
         ]
 
         stream = self.client.chat.completions.create(
@@ -273,14 +331,31 @@ class VoiceConversationPipeline:
             speech_pad_ms=self.config.speech_pad_ms,
         )
 
+        stt_stream = self.transcriber.create_stream()
+        transcript_collector = _TurnTranscriptCollector()
+        stt_stream.add_listener(transcript_collector)
+
         pre_roll: list[np.ndarray] = []
         pre_roll_chunks = 8
-        speech_buffer: list[np.ndarray] = []
+        speech_samples = 0
         is_speaking = False
         barge_in_counter = 0
+        min_utterance_samples = int(0.40 * self.config.vad_sample_rate)
+
+        def _begin_speech_stream(initial_chunks: list[np.ndarray]) -> None:
+            nonlocal is_speaking, speech_samples
+            is_speaking = True
+            speech_samples = 0
+            transcript_collector.reset()
+            stt_stream.start()
+            for frame in initial_chunks:
+                stt_stream.add_audio(frame, self.config.vad_sample_rate)
+                speech_samples += len(frame)
 
         self.audio.start()
-        console.print("\n[bold green]Listening...[/bold green] Speak naturally or interrupt mid-sentence (Ctrl+C to stop).\n")
+        console.print(
+            "\n[bold green]Listening...[/bold green] Speak naturally or interrupt mid-sentence (Ctrl+C to stop).\n"
+        )
 
         try:
             while not self._stop_event.is_set():
@@ -299,8 +374,7 @@ class VoiceConversationPipeline:
                         if barge_in_counter >= self.config.barge_in_frames:
                             self.audio.flush_output()
                             vad_iterator.reset_states()
-                            is_speaking = True
-                            speech_buffer = list(pre_roll)
+                            _begin_speech_stream(pre_roll)
                             pre_roll.clear()
                             barge_in_counter = 0
                     else:
@@ -319,23 +393,23 @@ class VoiceConversationPipeline:
                 speech_dict = vad_iterator(chunk, return_seconds=False)
                 if speech_dict:
                     if "start" in speech_dict:
-                        is_speaking = True
-                        speech_buffer = list(pre_roll) + [chunk]
+                        _begin_speech_stream(pre_roll + [chunk])
                         pre_roll.clear()
                     elif "end" in speech_dict and is_speaking:
-                        speech_buffer.append(chunk)
+                        stt_stream.add_audio(chunk, self.config.vad_sample_rate)
+                        speech_samples += len(chunk)
                         is_speaking = False
                         vad_iterator.reset_states()
 
-                        utterance = np.concatenate(speech_buffer)
-                        speech_buffer = []
-                        if len(utterance) < int(0.40 * self.config.vad_sample_rate):
+                        t0 = time.perf_counter()
+                        stt_stream.stop()
+                        stt_ms = (time.perf_counter() - t0) * 1000.0
+
+                        if speech_samples < min_utterance_samples:
                             continue
 
-                        t0 = time.perf_counter()
-                        tokens = self.stt_model.generate(utterance[np.newaxis, :])
-                        user_text = clean_transcript(self.tokenizer.decode_batch(tokens)[0])
-                        stt_ms = (time.perf_counter() - t0) * 1000.0
+                        raw_text = " ".join(transcript_collector.completed_lines)
+                        user_text = clean_transcript(raw_text)
 
                         if user_text:
                             console.print(f"\n[bold cyan]You[/bold cyan] [dim](STT {stt_ms:.0f}ms)[/dim]: {user_text}")
@@ -346,7 +420,8 @@ class VoiceConversationPipeline:
                             ).start()
                 else:
                     if is_speaking:
-                        speech_buffer.append(chunk)
+                        stt_stream.add_audio(chunk, self.config.vad_sample_rate)
+                        speech_samples += len(chunk)
                     else:
                         pre_roll.append(chunk)
                         if len(pre_roll) > pre_roll_chunks:
@@ -355,4 +430,7 @@ class VoiceConversationPipeline:
             console.print("\n[yellow]Stopping voice session...[/yellow]")
         finally:
             self._stop_event.set()
+            if is_speaking:
+                stt_stream.stop()
+            stt_stream.close()
             self.audio.stop()

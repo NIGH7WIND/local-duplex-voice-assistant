@@ -3,6 +3,14 @@ from typing import Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PersonaType = Literal["peer", "tutor", "concise"]
+MoonshineArchType = Literal[
+    "tiny",
+    "base",
+    "tiny-streaming",
+    "base-streaming",
+    "small-streaming",
+    "medium-streaming",
+]
 
 PERSONA_PROMPTS: dict[PersonaType, str] = {
     "peer": (
@@ -51,7 +59,9 @@ class AgentConfig(BaseSettings):
     history_window_turns: int = 8
 
     # STT & TTS settings
-    moonshine_model: str = "moonshine/base"
+    moonshine_language: str = "en"
+    moonshine_arch: MoonshineArchType = "medium-streaming"
+    moonshine_dir: Path = Path(".models/moonshine")
     kokoro_dir: Path = Path(".models/kokoro")
     kokoro_voice: str = "af_sarah"
     kokoro_speed: float = 1.0

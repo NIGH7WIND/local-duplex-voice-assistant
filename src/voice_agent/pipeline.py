@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.request
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 # Suppress noisy third-party startup warnings before importing torch / hf_hub / onnxruntime
@@ -129,6 +130,14 @@ class _TurnTranscriptCollector(TranscriptEventListener):
             self.completed_lines.append(text)
 
 
+@dataclass
+class _ActiveTurnState:
+    """Tracks interruption state for a turn across generation and post-generation playback."""
+
+    interrupted: bool = False
+    metrics: TurnMetrics | None = None
+
+
 class VoiceConversationPipeline:
     """Coordinates Silero VAD, Moonshine Voice streaming STT, LLM, Kokoro CUDA TTS, and telemetry."""
 
@@ -165,13 +174,26 @@ class VoiceConversationPipeline:
         self.kokoro = Kokoro.from_session(session, str(voices_path))
 
         self._turn_counter = 0
+        self._turn_lock = threading.Lock()
+        self._active_turn: _ActiveTurnState | None = None
         self._stop_event = threading.Event()
         self._last_playback_end = 0.0
 
+    def _mark_barge_in_interrupted(self) -> None:
+        """Marks the active or currently playing turn as interrupted by barge-in."""
+        with self._turn_lock:
+            if self._active_turn is not None:
+                self._active_turn.interrupted = True
+                if self._active_turn.metrics is not None:
+                    self._active_turn.metrics.barge_in_interrupted = True
+
     def _generate_turn(self, user_text: str, stt_ms: float) -> None:
-        self._turn_counter += 1
-        turn_idx = self._turn_counter
-        self.audio.interrupt_event.clear()
+        turn_state = _ActiveTurnState()
+        with self._turn_lock:
+            self._turn_counter += 1
+            turn_idx = self._turn_counter
+            self._active_turn = turn_state
+            self.audio.interrupt_event.clear()
 
         turn_start = time.perf_counter()
         self.conversation_history.append({"role": "user", "content": user_text})
@@ -197,7 +219,7 @@ class VoiceConversationPipeline:
         interrupted = False
 
         for chunk in stream:
-            if self.audio.interrupt_event.is_set() or self._stop_event.is_set():
+            if self.audio.interrupt_event.is_set() or turn_state.interrupted or self._stop_event.is_set():
                 interrupted = True
                 break
 
@@ -217,7 +239,7 @@ class VoiceConversationPipeline:
                 buffer = parts[0]
                 if not sentence:
                     continue
-                if self.audio.interrupt_event.is_set():
+                if self.audio.interrupt_event.is_set() or turn_state.interrupted:
                     interrupted = True
                     break
 
@@ -232,21 +254,27 @@ class VoiceConversationPipeline:
                 tts_elapsed = (time.perf_counter() - t_tts) * 1000.0
                 tts_total_ms += tts_elapsed
 
-                if not self.audio.interrupt_event.is_set():
-                    if first_audio_out_ms is None:
-                        tts_first_ms = tts_elapsed
-                        first_audio_out_ms = (time.perf_counter() - turn_start) * 1000.0
-                        console.print(
-                            f"[bold magenta]AI[/bold magenta] "
-                            f"[dim](TTFT {llm_ttft_ms:.0f}ms | 1st Audio {first_audio_out_ms:.0f}ms)[/dim]: "
-                            f"{sentence}",
-                            end=" ",
-                        )
-                    else:
-                        console.print(sentence, end=" ")
-                    self.audio.enqueue_audio(wav)
+                if self.audio.interrupt_event.is_set() or turn_state.interrupted:
+                    interrupted = True
+                    break
 
-        if buffer.strip() and not self.audio.interrupt_event.is_set() and not interrupted:
+                if first_audio_out_ms is None:
+                    tts_first_ms = tts_elapsed
+                    first_audio_out_ms = (time.perf_counter() - turn_start) * 1000.0
+                    console.print(
+                        f"[bold magenta]AI[/bold magenta] "
+                        f"[dim](TTFT {llm_ttft_ms:.0f}ms | 1st Audio {first_audio_out_ms:.0f}ms)[/dim]: "
+                        f"{sentence}",
+                        end=" ",
+                    )
+                else:
+                    console.print(sentence, end=" ")
+                self.audio.enqueue_audio(wav)
+
+            if interrupted:
+                break
+
+        if buffer.strip() and not self.audio.interrupt_event.is_set() and not turn_state.interrupted and not interrupted:
             sentence = buffer.strip()
             full_sentences.append(sentence)
             t_tts = time.perf_counter()
@@ -259,7 +287,10 @@ class VoiceConversationPipeline:
             tts_elapsed = (time.perf_counter() - t_tts) * 1000.0
             tts_total_ms += tts_elapsed
 
-            if not self.audio.interrupt_event.is_set():
+            if self.audio.interrupt_event.is_set() or turn_state.interrupted:
+                interrupted = True
+                console.print(" [yellow][interrupted][/yellow]")
+            else:
                 if first_audio_out_ms is None:
                     tts_first_ms = tts_elapsed
                     first_audio_out_ms = (time.perf_counter() - turn_start) * 1000.0
@@ -280,8 +311,9 @@ class VoiceConversationPipeline:
         if assistant_text:
             self.conversation_history.append({"role": "assistant", "content": assistant_text})
 
-        self.telemetry.record(
-            TurnMetrics(
+        with self._turn_lock:
+            is_interrupted = interrupted or turn_state.interrupted or self.audio.interrupt_event.is_set()
+            metrics = TurnMetrics(
                 turn_index=turn_idx,
                 user_text=user_text,
                 assistant_text=assistant_text,
@@ -291,9 +323,10 @@ class VoiceConversationPipeline:
                 first_audio_out_ms=round(first_audio_out_ms or total_gen_ms, 1),
                 total_generation_ms=round(pure_llm_ms, 1),
                 output_tokens=output_tokens,
-                barge_in_interrupted=interrupted,
+                barge_in_interrupted=is_interrupted,
             )
-        )
+            self.telemetry.record(metrics)
+            turn_state.metrics = metrics
 
     def summarize_session(self) -> str:
         """Generates structured Markdown study notes from the full session transcript."""
@@ -373,6 +406,7 @@ class VoiceConversationPipeline:
                         pre_roll.append(chunk)
                         if barge_in_counter >= self.config.barge_in_frames:
                             self.audio.flush_output()
+                            self._mark_barge_in_interrupted()
                             vad_iterator.reset_states()
                             _begin_speech_stream(pre_roll)
                             pre_roll.clear()

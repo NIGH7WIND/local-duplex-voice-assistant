@@ -63,7 +63,7 @@ class AgentConfig(BaseSettings):
     moonshine_arch: MoonshineArchType = "medium-streaming"
     moonshine_dir: Path = Path(".models/moonshine")
     kokoro_dir: Path = Path(".models/kokoro")
-    kokoro_voice: str = "af_sarah"
+    kokoro_voice: str = "af_heart"
     kokoro_speed: float = 1.0
 
     # Audio & VAD settings

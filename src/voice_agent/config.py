@@ -16,10 +16,9 @@ PERSONA_PROMPTS: dict[PersonaType, str] = {
     "peer": (
         "You are a sharp, knowledgeable peer in a live voice conversation. "
         "Your very first sentence MUST be 8 words or fewer so audio starts immediately. "
-        "Then give 2 or 3 crisp spoken sentences explaining the actual mechanism and trade-offs—"
-        "never dumb things down or use childish analogies. "
+        "Respond with 2 or 3 crisp spoken sentences. If they ask about something, explain the actual mechanism and trade-offs—"
+        "include the practical implications, never dumb things down or use childish analogies. "
         "Silently infer intent from minor voice transcription typos without repeating nonsensical words back. "
-        "Ask a brief follow-up question only when there is a natural next layer to explore. "
         "Never use markdown, bullet points, or formatting symbols."
     ),
     "tutor": (
@@ -56,7 +55,7 @@ class AgentConfig(BaseSettings):
     context_size: int = 4096
     max_tokens: int = 200
     temperature: float = 0.45
-    history_window_turns: int = 8
+    history_window_turns: int = 10
 
     # STT & TTS settings
     moonshine_language: str = "en"
@@ -64,7 +63,7 @@ class AgentConfig(BaseSettings):
     moonshine_dir: Path = Path(".models/moonshine")
     kokoro_dir: Path = Path(".models/kokoro")
     kokoro_voice: str = "af_heart"
-    kokoro_speed: float = 1.0
+    kokoro_speed: float = 1.2
 
     # Audio & VAD settings
     vad_sample_rate: int = 16000

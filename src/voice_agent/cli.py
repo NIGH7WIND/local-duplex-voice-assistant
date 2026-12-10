@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 from pathlib import Path
+import sounddevice as sd
 from rich.console import Console
 from rich.table import Table
+from rich.prompt import IntPrompt
 
 from voice_agent.audio_io import FullDuplexAudioEngine, resolve_audio_devices
 from voice_agent.config import AgentConfig
@@ -13,6 +15,40 @@ from voice_agent.server import LlamaServerManager
 
 console = Console()
 
+def parse_device_arg(value: str | None) -> int | str | None:
+    """Convert numeric CLI device indices to int while keeping device-name substrings as str."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return stripped
+
+def pick_device(kind: str) -> int:
+    """kind: 'input' or 'output'. Show a numbered menu of usable devices, return chosen index."""
+    key = f"max_{kind}_channels"
+    hostapis = sd.query_hostapis()
+    wasapi = next((i for i, a in enumerate(hostapis) if "WASAPI" in a["name"]), None)
+
+    choices = [
+        (i, d) for i, d in enumerate(sd.query_devices())
+        if d[key] > 0
+        and (wasapi is None or d["hostapi"] == wasapi)
+        and not d["name"].strip().endswith("()")
+    ]
+    valid = {str(i) for i, _ in choices}
+
+    default = sd.default.device[0 if kind == "input" else 1]
+    default = default if str(default) in valid else int(min(valid, key=int))
+
+    for i, d in choices:
+        mark = " [green](default)[/green]" if i == default else ""
+        console.print(f"  [cyan]{i:>3}[/cyan]  {d['name'].strip()}{mark}")
+
+    return IntPrompt.ask(f"Select {kind} device", choices=sorted(valid, key=int), default=default)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -30,6 +66,18 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Hugging Face GGUF repo:quant passed to llama-server -hf",
     )
+    parser.add_argument(
+        "--input-device",
+        default=None,
+        help="Audio input device index or name substring (useful for splitting mic from Truke OWS output)",
+    )
+    parser.add_argument(
+        "--output-device",
+        default=None,
+        help="Audio output device index or name substring (e.g., Truke Buds Liberty output)",
+    )
+    parser.add_argument("--select-devices", action="store_true",
+                    help="Interactively choose input/output devices")
     parser.add_argument(
         "--no-spawn",
         action="store_true",
@@ -87,12 +135,23 @@ def export_session_artifacts(pipeline: VoiceConversationPipeline, sessions_dir: 
 
 def main() -> None:
     args = parse_args()
+
     config = AgentConfig()
 
     if args.persona:
         config.persona = args.persona
     if args.hf_model:
         config.hf_model = args.hf_model
+    if args.select_devices:
+        console.print("[bold]Input devices[/bold]")
+        config.input_device = pick_device("input")
+        console.print("[bold]Output devices[/bold]")
+        config.output_device = pick_device("output")
+    else:
+        if args.input_device is not None:
+            config.input_device = parse_device_arg(args.input_device)
+        if args.output_device is not None:
+            config.output_device = parse_device_arg(args.output_device)
     if args.no_spawn:
         config.auto_spawn_server = False
     if args.speaker_gate:
